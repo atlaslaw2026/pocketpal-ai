@@ -1,0 +1,193 @@
+# Gate 1: unsigned iOS build of the PocketPal fork on a GitHub macOS runner.
+#
+# Modeled directly on upstream's own CI job (.github/workflows/ci.yml,
+# job "build-ios" in a-ghorbani/pocketpal-ai, read 2026-12-17), which already
+# builds the iOS Release configuration unsigned on every push/PR to main.
+# This file is a DRAFT for the fork (atlaslaw2026/pocketpal-ai); it is not
+# installed anywhere yet. The repo is public, so macOS runner minutes are free.
+#
+# Output: PocketPal.app (unsigned, Release-iphoneos), zipped and uploaded as
+# the workflow artifact "PocketPal-unsigned-app". An unsigned .app is what the
+# sideload step (SideStore/AltStore) re-signs with Clinton's free Apple ID.
+
+name: Build unsigned iOS app
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    runs-on: macos-26 # macOS 26 image carries the Xcode 26 toolchain the project requires
+    timeout-minutes: 180
+    env:
+      NODE_OPTIONS: '--max-old-space-size=8192'
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.0' # pinned in .nvmrc and package.json engines
+          cache: 'yarn'
+
+      - name: Install Yarn 1 (Classic)
+        run: npm install -g yarn@1.22.22 # pinned by packageManager in package.json
+
+      - name: Install dependencies
+        # Runs the project's postinstall (scripts/postinstall.sh, incl. patch-package
+        # patches under patches/**) exactly as upstream CI does.
+        run: yarn install --frozen-lockfile
+
+      - name: Restore enriched-markdown native assets
+        # Same guard as upstream CI: a cached node_modules can hold a failed
+        # download, so run the package's postinstall directly once.
+        run: INIT_CWD="$GITHUB_WORKSPACE" node node_modules/react-native-enriched-markdown/postinstall.mjs
+
+      # The repo does not carry real config files (they hold live Firebase /
+      # Supabase / Google values). Upstream CI substitutes dummies; the core
+      # on-device chat works without backend keys. Same three files as CI.
+      - name: Create Env.xcconfig (dummy values, as upstream CI)
+        run: |
+          cat > ios/Config/Env.xcconfig << 'EOL'
+          // This file contains environment-specific build settings.
+
+          GOOGLE_WEB_CLIENT_ID = dummy-web-client-id.apps.googleusercontent.com
+          REVERSED_GOOGLE_IOS_CLIENT_ID = com.googleusercontent.apps.dummy-ios-client-id
+
+          EOL
+
+      - name: Create dummy .env file (as upstream CI)
+        run: |
+          cat > .env << 'EOL'
+          FIREBASE_FUNCTIONS_URL=https://dummy-firebase-url.com
+
+          # PalsHub/Supabase Configuration
+          SUPABASE_URL=https://dummy-supabase-url.supabase.co
+          SUPABASE_ANON_KEY=dummy-anon-key-for-ci-builds
+          PALSHUB_API_BASE_URL=https://dummy-palshub-api.com
+
+          # App Configuration
+          APP_URL=pocketpal://app
+
+          # Feature Flags (true/false)
+          ENABLE_PALSHUB_INTEGRATION=true
+          ENABLE_AUTHENTICATION=true
+          ENABLE_OFFLINE_MODE=true
+
+          # Google Sign-In Configuration
+          GOOGLE_IOS_CLIENT_ID=dummy-ios-client-id.apps.googleusercontent.com
+          GOOGLE_WEB_CLIENT_ID=dummy-web-client-id.apps.googleusercontent.com
+          EOL
+
+      - name: Create dummy GoogleService-Info.plist (as upstream CI)
+        run: |
+          cat > ios/GoogleService-Info.plist << 'EOL'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CLIENT_ID</key>
+            <string>dummy-client-id.apps.googleusercontent.com</string>
+            <key>REVERSED_CLIENT_ID</key>
+            <string>com.googleusercontent.apps.dummy-client-id</string>
+            <key>API_KEY</key>
+            <string>dummy-api-key-for-ci-builds</string>
+            <key>GCM_SENDER_ID</key>
+            <string>000000000000</string>
+            <key>PLIST_VERSION</key>
+            <string>1</string>
+            <key>BUNDLE_ID</key>
+            <string>ai.pocketpal</string>
+            <key>PROJECT_ID</key>
+            <string>dummy-project-for-ci</string>
+            <key>STORAGE_BUCKET</key>
+            <string>dummy-project-for-ci.appspot.com</string>
+            <key>IS_ADS_ENABLED</key>
+            <false/>
+            <key>IS_ANALYTICS_ENABLED</key>
+            <false/>
+            <key>IS_APPINVITE_ENABLED</key>
+            <false/>
+            <key>IS_GCM_ENABLED</key>
+            <true/>
+            <key>IS_SIGNIN_ENABLED</key>
+            <true/>
+            <key>GOOGLE_APP_ID</key>
+            <string>1:000000000000:ios:0000000000000000</string>
+          </dict>
+          </plist>
+          EOL
+
+      - name: Install CocoaPods dependencies
+        # pod install also runs the React Native New Architecture codegen;
+        # the project documents no separate codegen step.
+        run: |
+          cd ios
+          pod install
+          cd ..
+
+      - name: Select default Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+
+      - name: Ensure Metal toolchain
+        run: |
+          xcrun -sdk iphoneos metal -v || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build iOS Release (unsigned)
+        # The exact unsigned invocation upstream CI uses for this project.
+        run: |
+          cd ios
+          xcodebuild \
+            -workspace PocketPal.xcworkspace \
+            -scheme PocketPal \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO \
+            2>&1 | tee ../ios-build.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "::error::iOS build failed (exit $EXIT_CODE)"
+            grep -B 5 -A 20 "error:" ../ios-build.log | tail -200 || tail -100 ../ios-build.log
+            exit $EXIT_CODE
+          fi
+
+      - name: Verify iOS payload
+        run: scripts/verify-ios-payload.sh ios/build/Build/Products/Release-iphoneos/PocketPal.app --require-marker
+
+      - name: Verify the Plus gate is open in a source build
+        # Gate 1 evidence for the plan's core claim: a build from source
+        # carries every PocketPal Plus feature with no purchase.
+        run: scripts/verify-plus-gate.sh ios/build/Build/Products/Release-iphoneos/PocketPal.app --ungated
+
+      - name: Zip the unsigned app
+        run: |
+          cd ios/build/Build/Products/Release-iphoneos
+          ditto -c -k --sequesterRsrc --keepParent PocketPal.app "$GITHUB_WORKSPACE/PocketPal-unsigned.zip"
+
+      - name: Upload unsigned app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PocketPal-unsigned-app
+          path: PocketPal-unsigned.zip
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: ios-build.log
